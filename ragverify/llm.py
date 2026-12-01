@@ -25,7 +25,8 @@ from pydantic import BaseModel, ValidationError
 
 from . import jsonx
 from .budget import Budget, BudgetExceeded
-from .config import Settings
+from .config import Settings, clean_api_key
+from .gemini import GeminiNativeClient, is_gemini_endpoint
 from .schemas import Usage
 from .tokens import count_tokens, estimate_cost
 
@@ -47,6 +48,12 @@ class SchemaError(LLMError):
 
 
 def _is_retryable(exc: Exception) -> bool:
+    # Errors that know whether they are transient say so; text matching is
+    # the fallback. Without this an auth error whose message happened to
+    # contain "connection" or a status-like number was retried pointlessly.
+    explicit = getattr(exc, "retryable", None)
+    if isinstance(explicit, bool):
+        return explicit
     text = f"{type(exc).__name__} {exc}".lower()
     return any(marker in text for marker in _RETRYABLE)
 
@@ -74,11 +81,21 @@ class LLMClient:
 
     @staticmethod
     def _build_client(settings: Settings) -> Any:
+        api_key = clean_api_key(settings.api_key)
+        if not api_key:
+            raise LLMError("No API key configured. Set OPENAI_API_KEY or pass one in the UI.")
+
+        # Gemini goes through its native API with the key in x-goog-api-key.
+        # The OpenAI SDK can only send "Authorization: Bearer", which Google
+        # rejects for the new AQ. keys. See gemini.py.
+        if is_gemini_endpoint(settings.base_url):
+            return GeminiNativeClient(
+                api_key, settings.base_url, timeout=settings.request_timeout_s * 4
+            )
+
         from openai import OpenAI
 
-        if not settings.api_key:
-            raise LLMError("No API key configured. Set OPENAI_API_KEY or pass one in the UI.")
-        kwargs: dict[str, Any] = {"api_key": settings.api_key, "timeout": settings.request_timeout_s * 4}
+        kwargs: dict[str, Any] = {"api_key": api_key, "timeout": settings.request_timeout_s * 4}
         if settings.base_url:
             kwargs["base_url"] = settings.base_url
         return OpenAI(**kwargs)
@@ -113,7 +130,9 @@ class LLMClient:
         # Reserve before spending. A retry is a real request and must be
         # counted, so the check sits inside the attempt loop.
         last: Exception | None = None
+        attempts = 0
         for attempt in range(self.settings.max_retries):
+            attempts = attempt + 1
             if self.budget is not None:
                 self.budget.check()
                 # A fixed per-request timeout does not respect the run
@@ -150,7 +169,10 @@ class LLMClient:
                 log.warning("LLM call failed (%s); retrying in %.1fs", exc, delay)
                 time.sleep(delay)
 
-        raise LLMError(f"LLM call failed after {self.settings.max_retries} attempts: {last}") from last
+        # Report the attempts actually made: an auth error stops after one, and
+        # "after 3 attempts" sent people looking for a flaky network instead.
+        plural = "" if attempts == 1 else "s"
+        raise LLMError(f"LLM call failed after {attempts} attempt{plural}: {last}") from last
 
     def _record(self, response: Any, prompt_text: str) -> None:
         usage = getattr(response, "usage", None)

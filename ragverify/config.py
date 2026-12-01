@@ -43,6 +43,23 @@ DEFAULT_SEARX_ENDPOINTS = (
 )
 
 
+def clean_api_key(key: str | None) -> str:
+    """Remove what copy-and-paste adds around a key.
+
+    Keys pasted on a phone often carry a trailing space or newline, quotes, a
+    "Bearer " prefix copied from a code sample, or invisible characters such as
+    a zero-width space. Any of these makes the provider reply "API key not
+    valid" for a key that is fine. Real keys are printable ASCII with no
+    spaces, so everything else is dropped.
+    """
+    if not key:
+        return ""
+    text = str(key).strip().strip("\"'").strip()
+    if text.lower().startswith("bearer "):
+        text = text[7:]
+    return "".join(ch for ch in text if 33 <= ord(ch) <= 126).strip("\"'")
+
+
 _DOTENV_LOADED = False
 
 
